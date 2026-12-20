@@ -309,7 +309,7 @@ function openForm(book=null, opts={}){editingId=book?.id||null;
 }
 function attemptCloseForm(){if(formIsOpen&&formDirty&&!confirm('You have unsaved changes. Close without saving?'))return;closeForm()}
 function closeForm(){$('modalHost').innerHTML='';editingId=null;currentPhoto=null;formDirty=false;formIsOpen=false}
-function compressImage(file){return new Promise(resolve=>{const reader=new FileReader();reader.onload=()=>{const img=new Image();img.onload=()=>{const max=1000,scale=Math.min(1,max/Math.max(img.width,img.height)),c=document.createElement('canvas');c.width=Math.round(img.width*scale);c.height=Math.round(img.height*scale);c.getContext('2d').drawImage(img,0,0,c.width,c.height);resolve(c.toDataURL('image/jpeg',.78))};img.onerror=()=>resolve(reader.result);img.src=reader.result};reader.onerror=()=>resolve(null);reader.readAsDataURL(file)})}
+function compressImage(file,max=1000,quality=.78){return new Promise(resolve=>{const reader=new FileReader();reader.onload=()=>{const img=new Image();img.onload=()=>{const scale=Math.min(1,max/Math.max(img.width,img.height)),c=document.createElement('canvas');c.width=Math.round(img.width*scale);c.height=Math.round(img.height*scale);c.getContext('2d').drawImage(img,0,0,c.width,c.height);resolve(c.toDataURL('image/jpeg',quality))};img.onerror=()=>resolve(reader.result);img.src=reader.result};reader.onerror=()=>resolve(null);reader.readAsDataURL(file)})}
 async function lookupAuthor(){const si=$('authorSi').value.trim(),hint=$('lookupHint');if(!si){hint.textContent="Enter the author's Sinhala name first.";return}hint.textContent='Searching…';try{const u='https://www.wikidata.org/w/api.php?action=wbsearchentities&search='+encodeURIComponent(si)+'&language=si&uselang=en&type=item&limit=8&format=json&origin=*';const r=await fetch(u);if(!r.ok)throw Error();const d=await r.json(),items=(d.search||[]).filter(x=>x.label);if(!items.length){hint.textContent='No likely match found. Enter the English name manually.';return}hint.innerHTML='Possible matches: '+items.slice(0,5).map(x=>`<button type="button" class="tiny" data-action="chooseauthor" data-label="${esc(x.label)}">${esc(x.label)}</button>`).join(' ')}catch(e){hint.textContent='Online lookup unavailable. Enter the English name manually.'}}
 function download(name,content,type){const blob=new Blob([content],{type}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1500)}
 const csvFields=['titleEn','titleSi','authorEn','authorSi','bookType','category','readingStatus','language','country','translatorEn','translatorSi','translator','boxName','boxNumber','notes','removed'];
@@ -373,19 +373,68 @@ function ocrIconSvg(){
 
 // Language data sources, tried in order. tessdata_fast (GitHub) is small and quick; the second is Tesseract.js' own default.
 const OCR_LANG_SOURCES = [
+  { label:'tessdata_best', opts:{ langPath:'https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/main/', gzip:false } },
   { label:'tessdata_fast', opts:{ langPath:'https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/', gzip:false } },
   { label:'default', opts:{} }
 ];
-async function createOcrWorker(Tess, logger, statusEl){
+async function createOcrWorker(Tess, logger, statusEl, langsWanted){
   let lastErr = null;
-  for(const langs of [OCR_LANGS, 'eng']){
-    if(langs !== OCR_LANGS && statusEl) statusEl.textContent = 'Sinhala data unavailable — trying English only…';
+  const wanted = langsWanted || OCR_LANGS;
+  for(const langs of (wanted === 'eng' ? ['eng'] : [wanted])){
     for(const src of OCR_LANG_SOURCES){
       try{ return await Tess.createWorker(langs, 1, Object.assign({}, src.opts, { logger })); }
       catch(e){ lastErr = e; console.warn('OCR setup failed ('+langs+' / '+src.label+'):', e); }
     }
   }
   throw (lastErr instanceof Error) ? lastErr : new Error(String((lastErr && lastErr.message) || lastErr || 'Unknown OCR error'));
+}
+
+// Grayscale + contrast stretch (1st–99th percentile) to help dim or low-contrast photos.
+function preprocessForOcr(src){
+  return new Promise(resolve=>{
+    const img = new Image();
+    img.onload = ()=>{
+      try{
+        const c = document.createElement('canvas');
+        c.width = img.width; c.height = img.height;
+        const ctx = c.getContext('2d', { willReadFrequently:true });
+        ctx.drawImage(img, 0, 0);
+        const d = ctx.getImageData(0, 0, c.width, c.height), px = d.data, hist = new Uint32Array(256);
+        for(let i=0;i<px.length;i+=4){ const g = (px[i]*0.299 + px[i+1]*0.587 + px[i+2]*0.114) | 0; px[i]=g; hist[g]++; }
+        const total = px.length/4; let acc = 0, lo = 0, hi = 255;
+        for(let v=0; v<256; v++){ acc += hist[v]; if(acc >= total*0.01){ lo = v; break; } }
+        acc = 0;
+        for(let v=255; v>=0; v--){ acc += hist[v]; if(acc >= total*0.01){ hi = v; break; } }
+        const range = Math.max(1, hi-lo);
+        for(let i=0;i<px.length;i+=4){ const g = Math.max(0, Math.min(255, Math.round((px[i]-lo)*255/range))); px[i]=px[i+1]=px[i+2]=g; }
+        ctx.putImageData(d, 0, 0);
+        resolve(c.toDataURL('image/png'));
+      }catch(e){ resolve(src); }
+    };
+    img.onerror = ()=> resolve(src);
+    img.src = src;
+  });
+}
+
+// Reads every photo with one language; keeps only confident lines. Returns { lines:[{text,conf}], avg }.
+async function ocrPass(Tess, langs, photos, logger, statusEl, label){
+  const worker = await createOcrWorker(Tess, logger, statusEl, langs);
+  const lines = []; let confSum = 0, confN = 0;
+  try{
+    await worker.setParameters({ tessedit_pageseg_mode:'3', preserve_interword_spaces:'1' });
+    for(let i=0;i<photos.length;i++){
+      if(statusEl) statusEl.textContent = `${label} — photograph ${i+1} of ${photos.length}…`;
+      const prepared = await preprocessForOcr(photos[i].ocrUrl || photos[i].dataUrl);
+      const res = await worker.recognize(prepared);
+      const ls = (res && res.data && res.data.lines) ? res.data.lines : [];
+      if(ls.length){
+        ls.forEach(l=>{ const t = (l.text||'').replace(/\s+/g,' ').trim(); if(t){ lines.push({ text:t, conf:l.confidence||0 }); confSum += l.confidence||0; confN++; } });
+      }else if(res && res.data && res.data.text){
+        res.data.text.split(/\r?\n/).map(t=>t.trim()).filter(Boolean).forEach(t=>lines.push({ text:t, conf:60 }));
+      }
+    }
+  } finally { try{ await worker.terminate(); }catch(e){} }
+  return { lines, avg: confN ? confSum/confN : 0 };
 }
 
 function hasOcrConsent(){
@@ -503,8 +552,9 @@ async function handleIncomingScanFiles(fileList){
   for(const f of files){
     if(f.size > 10*1024*1024){ toast('Skipped a file larger than 10 MB.'); continue; }
     const dataUrl = await compressImage(f);
+    const ocrUrl = await compressImage(f, 2400, 0.92);
     if(dataUrl){
-      scanPhotos.push({ id: uid(), dataUrl, label: f.name || 'photo', ocrText: '' });
+      scanPhotos.push({ id: uid(), dataUrl, ocrUrl: ocrUrl || dataUrl, label: f.name || 'photo', ocrText: '' });
       added++;
     }
   }
@@ -573,25 +623,29 @@ async function runScanOcr(){
   let worker = null;
   try{
     const Tess = await ensureTesseractLoaded(msg=>{ if(statusEl) statusEl.textContent = msg; });
-    if(statusEl) statusEl.textContent = 'Initialising English + Sinhala OCR worker…';
-    worker = await createOcrWorker(Tess, m=>{
-      if(!statusEl || !barEl) return;
-      if(m.status) statusEl.textContent = `Page ${texts.length+1}/${scanPhotos.length}: ${m.status}…`;
+    const totalSteps = 2;
+    const mkLogger = step => m=>{
+      if(!barEl) return;
       if(typeof m.progress === 'number'){
-        const overall = ((texts.length + m.progress) / scanPhotos.length) * 100;
-        barEl.style.width = Math.min(100, Math.round(overall)) + '%';
+        barEl.style.width = Math.min(100, Math.round(((step + m.progress) / totalSteps) * 100)) + '%';
       }
-    }, statusEl);
+    };
+    if(statusEl) statusEl.textContent = 'Preparing English reader (first time downloads language data — may take a minute)…';
+    const eng = await ocrPass(Tess, 'eng', scanPhotos, mkLogger(0), statusEl, 'English text');
+    let sin = { lines:[], avg:0 };
+    try{
+      if(statusEl) statusEl.textContent = 'Preparing Sinhala reader (first time downloads language data)…';
+      sin = await ocrPass(Tess, 'sin', scanPhotos, mkLogger(1), statusEl, 'Sinhala text');
+    }catch(sinErr){ console.warn('Sinhala OCR unavailable:', sinErr); }
+    if(barEl) barEl.style.width = '100%';
 
-    for(let i=0; i<scanPhotos.length; i++){
-      if(statusEl) statusEl.textContent = `Recognising text in photograph ${i+1} of ${scanPhotos.length}…`;
-      const res = await worker.recognize(scanPhotos[i].dataUrl);
-      const t = (res?.data?.text || '').trim();
-      scanPhotos[i].ocrText = t;
-      texts.push(t);
-    }
+    const sinRe = /[\u0D80-\u0DFF]/;
+    const goodEng = eng.lines.filter(l=>!sinRe.test(l.text) && l.conf >= 60 && /[A-Za-z]{2,}/.test(l.text)).map(l=>l.text);
+    const goodSin = sin.lines.filter(l=>sinRe.test(l.text) && l.conf >= 45 && (l.text.match(/[\u0D80-\u0DFF]/g)||[]).length >= 3).map(l=>l.text);
+    const texts = [ goodEng.join('\n'), goodSin.join('\n') ];
+    texts.forEach((t,i)=>{ if(scanPhotos[0] && i===0) scanPhotos[0].ocrText = t; });
 
-    const combined = texts.filter(Boolean).join('\n---\n');
+    const combined = texts.filter(Boolean).join('\n');
     if($('scanRawDetails') && $('scanRawText')){
       $('scanRawDetails').classList.remove('hidden');
       $('scanRawText').textContent = combined || '(No readable text detected)';
