@@ -360,7 +360,7 @@ $('confirmDeleteAllBtn').onclick=async()=>{if($('deleteConfirmInput').value.trim
 (async()=>{try{if(!('indexedDB'in window))throw Error('IndexedDB unavailable');db=await openDB();if(navigator.storage&&navigator.storage.persist){navigator.storage.persist().catch(()=>{})}setView(viewMode);await refresh()}catch(e){console.error(e);$('bookGrid').innerHTML='<div class="empty">This browser could not open local storage. Try a recent version of Safari, Chrome, or Firefox.</div>'}
 })();
 // --- Scan a Book (OCR) Module ---
-const TESSERACT_CDN = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
+const TESSERACT_CDN = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
 const OCR_LANGS = 'eng+sin';
 let scanPhotos = []; // { id, dataUrl, label, ocrText, status }
 let ocrBusy = false;
@@ -369,6 +369,23 @@ let tesseractLoaderPromise = null;
 
 function ocrIconSvg(){
   return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2"></path><path d="M17 3h2a2 2 0 0 1 2 2v2"></path><path d="M21 17v2a2 2 0 0 1-2 2h-2"></path><path d="M7 21H5a2 2 0 0 1-2-2v-2"></path><circle cx="12" cy="12" r="3"></circle></svg>';
+}
+
+// Language data sources, tried in order. tessdata_fast (GitHub) is small and quick; the second is Tesseract.js' own default.
+const OCR_LANG_SOURCES = [
+  { label:'tessdata_fast', opts:{ langPath:'https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/', gzip:false } },
+  { label:'default', opts:{} }
+];
+async function createOcrWorker(Tess, logger, statusEl){
+  let lastErr = null;
+  for(const langs of [OCR_LANGS, 'eng']){
+    if(langs !== OCR_LANGS && statusEl) statusEl.textContent = 'Sinhala data unavailable — trying English only…';
+    for(const src of OCR_LANG_SOURCES){
+      try{ return await Tess.createWorker(langs, 1, Object.assign({}, src.opts, { logger })); }
+      catch(e){ lastErr = e; console.warn('OCR setup failed ('+langs+' / '+src.label+'):', e); }
+    }
+  }
+  throw (lastErr instanceof Error) ? lastErr : new Error(String((lastErr && lastErr.message) || lastErr || 'Unknown OCR error'));
 }
 
 function hasOcrConsent(){
@@ -557,16 +574,14 @@ async function runScanOcr(){
   try{
     const Tess = await ensureTesseractLoaded(msg=>{ if(statusEl) statusEl.textContent = msg; });
     if(statusEl) statusEl.textContent = 'Initialising English + Sinhala OCR worker…';
-    worker = await Tess.createWorker(OCR_LANGS, 1, {
-      logger: m=>{
-        if(!statusEl || !barEl) return;
-        if(m.status) statusEl.textContent = `Page ${texts.length+1}/${scanPhotos.length}: ${m.status}…`;
-        if(typeof m.progress === 'number'){
-          const overall = ((texts.length + m.progress) / scanPhotos.length) * 100;
-          barEl.style.width = Math.min(100, Math.round(overall)) + '%';
-        }
+    worker = await createOcrWorker(Tess, m=>{
+      if(!statusEl || !barEl) return;
+      if(m.status) statusEl.textContent = `Page ${texts.length+1}/${scanPhotos.length}: ${m.status}…`;
+      if(typeof m.progress === 'number'){
+        const overall = ((texts.length + m.progress) / scanPhotos.length) * 100;
+        barEl.style.width = Math.min(100, Math.round(overall)) + '%';
       }
-    });
+    }, statusEl);
 
     for(let i=0; i<scanPhotos.length; i++){
       if(statusEl) statusEl.textContent = `Recognising text in photograph ${i+1} of ${scanPhotos.length}…`;
@@ -606,7 +621,7 @@ async function runScanOcr(){
     const isOfflineErr = err && err.message === 'OFFLINE_ENGINE_MISSING';
     errBox.innerHTML = isOfflineErr
       ? '<strong>Offline OCR unavailable:</strong> Tesseract.js (English + Sinhala) has not been cached on this device yet. Connect to the internet once to enable offline OCR, or add the book manually.'
-      : `<strong>OCR failed:</strong> ${esc(err?.message || 'Could not read photograph.')} You can retry with clearer photos or add the book manually.`;
+      : `<strong>OCR failed:</strong> ${esc((err && err.message) || String(err) || 'Could not read photograph.')} You can retry with clearer photos or add the book manually.`;
     errBox.classList.remove('hidden');
   }finally{
     if(worker){

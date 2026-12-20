@@ -1,4 +1,4 @@
-const CACHE_NAME = 'my-library-pwa-v6-4';
+const CACHE_NAME = 'my-library-pwa-v6-5';
 const APP_SHELL = ['./', './index.html', './logo.png', './manifest.webmanifest',
   './icons/icon-192.png', './icons/icon-512.png', './icons/icon-512-maskable.png', './icons/apple-touch-icon.png'];
 
