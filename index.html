@@ -298,7 +298,7 @@ function openForm(book=null, opts={}){editingId=book?.id||null;
  <div class="field"><label for="translatorSi">Translator · Sinhala (optional)</label><input id="translatorSi" list="translatorsSiList" lang="si" value="${esc(book?.translatorSi||'')}" placeholder="සිංහල නම">${datalist('translatorsSiList',translatorsSi)}</div>
  <div class="field"><label for="boxName">Box name (optional)</label><input id="boxName" list="boxNamesList" value="${esc(book?.boxName||'')}" placeholder="e.g. Literature">${datalist('boxNamesList',boxNames)}</div>
  <div class="field"><label for="boxNumber">Box number (optional)</label><input id="boxNumber" list="boxNumbersList" value="${esc(book?.boxNumber||'')}" placeholder="e.g. 01">${datalist('boxNumbersList',boxNumbers)}</div>
- <div class="field full"><label>Photo of the book (cover)</label><div class="photo-row"><img id="photoPreview" class="photo-preview" src="${currentPhoto||''}" style="${currentPhoto?'':'display:none'}" alt="Book cover preview"><div><div class="cover-edit-actions"><button type="button" class="btn" id="coverCameraBtn" type="button">Take new photo</button><label class="btn" for="photoInput" style="margin:0">Upload image</label><button type="button" class="btn danger" data-action="clearphoto" style="${currentPhoto?'':'display:none'}" id="removePhoto">Remove cover</button></div><input id="photoInput" type="file" accept="image/*" hidden><div class="hint">Optional. Keep, replace, retake, or remove the cover before saving.</div></div></div></div>
+ <div class="field full"><label>Photo of the book (cover)</label><div class="photo-row"><img id="photoPreview" class="photo-preview" src="${currentPhoto||''}" style="${currentPhoto?'':'display:none'}" alt="Book cover preview"><div><div class="cover-edit-actions"><button type="button" class="btn" id="coverCameraBtn">Take new photo</button><label class="btn" for="photoInput" style="margin:0">Upload image</label><button type="button" class="btn danger" data-action="clearphoto" style="${currentPhoto?'':'display:none'}" id="removePhoto">Remove cover</button></div><input id="photoInput" type="file" accept="image/*" hidden><div class="hint">Optional. Keep, replace, retake, or remove the cover before saving.</div></div></div></div>
  <div class="field full"><label for="notes">Notes (optional)</label><textarea id="notes" placeholder="Edition, condition, series, or anything useful…">${esc(book?.notes||'')}</textarea></div>
  </div><div class="form-actions"><button type="button" class="btn" data-action="close">Cancel</button><button class="btn primary" type="submit">Save book</button></div></form></div></div>`;
  $('backdrop').addEventListener('click',e=>{if(e.target.id==='backdrop')attemptCloseForm()});$('bookForm').addEventListener('input',()=>{formDirty=true});$('bookForm').addEventListener('change',()=>{formDirty=true});$('photoInput').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)return;if(f.size>8*1024*1024){toast('Please choose a photo smaller than 8 MB.');e.target.value='';return}currentPhoto=await compressImage(f);formDirty=true;$('photoPreview').src=currentPhoto;$('photoPreview').style.display='block';$('removePhoto').style.display='inline-block'});
@@ -358,6 +358,7 @@ $('deleteConfirmInput').oninput=()=>{$('confirmDeleteAllBtn').disabled=$('delete
 $('confirmDeleteAllBtn').onclick=async()=>{if($('deleteConfirmInput').value.trim()!=='DELETE')return;const btn=$('confirmDeleteAllBtn');btn.disabled=true;try{await clearAllRecords();resetDeleteConfirm();await refresh();toast('Entire library permanently deleted.')}catch(err){console.error(err);toast('Could not delete library data.');btn.disabled=false}};
 
 (async()=>{try{if(!('indexedDB'in window))throw Error('IndexedDB unavailable');db=await openDB();if(navigator.storage&&navigator.storage.persist){navigator.storage.persist().catch(()=>{})}setView(viewMode);await refresh()}catch(e){console.error(e);$('bookGrid').innerHTML='<div class="empty">This browser could not open local storage. Try a recent version of Safari, Chrome, or Firefox.</div>'}
+})();
 // --- Scan a Book (OCR) Module ---
 const TESSERACT_CDN = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
 const OCR_LANGS = 'eng+sin';
@@ -659,7 +660,6 @@ function applyOcrBadgesToForm(detectedSet, rawText){
   }
 }
 
-})();
 })();
 
   // Installable/offline app support. Service workers require HTTPS or localhost.
