@@ -437,6 +437,72 @@ async function ocrPass(Tess, langs, photos, logger, statusEl, label){
   return { lines, avg: confN ? confSum/confN : 0 };
 }
 
+// ---- Optional: read book details with Claude vision (user's own API key) ----
+const AI_MODEL = 'claude-sonnet-5-5';
+const AI_PROMPT = `These photos show ONE book (front cover, title page, and/or copyright page). Read the printed text and reply with ONLY a JSON object, no other words, with exactly these keys:
+{"titleEn":"","titleSi":"","authorEn":"","authorSi":"","translatorEn":"","translatorSi":"","language":"","bookType":""}
+Rules: copy text exactly as printed; write Sinhala text in Sinhala script and English text in English. Do NOT translate or transliterate between languages and do NOT guess: use an empty string for anything not clearly visible. "language" is the language of the book's main text: Sinhala, English or Other. "bookType" is "Translation" only if a translator is credited, otherwise "". Do not include publisher, ISBN or subtitles in the title unless they are part of it.`;
+function getAiKey(){ try{ return localStorage.getItem('myLibraryClaudeKey') || ''; }catch{ return ''; } }
+function setAiKey(k){ try{ if(k) localStorage.setItem('myLibraryClaudeKey', k); else localStorage.removeItem('myLibraryClaudeKey'); }catch{} }
+
+async function runAiScan(){
+  if(!scanPhotos.length || ocrBusy) return;
+  const errBox = $('scanErrorBox'), progBox = $('scanProgress'), statusEl = $('scanStatusText'), barEl = $('scanBarFill');
+  const showErr = html => { errBox.innerHTML = html; errBox.classList.remove('hidden'); };
+  errBox.classList.add('hidden');
+  const key = (($('aiKeyInput') && $('aiKeyInput').value) || '').trim();
+  if(!key){ if($('aiBox')) $('aiBox').open = true; showErr('<strong>API key needed:</strong> open “Better accuracy: read with Claude AI” and paste your Anthropic API key first.'); return; }
+  if(!navigator.onLine){ showErr('<strong>You are offline.</strong> AI reading needs an internet connection.'); return; }
+  setAiKey(key);
+  ocrBusy = true; renderScanQueue();
+  progBox.classList.remove('hidden');
+  if(statusEl) statusEl.textContent = 'Sending photos to Claude and reading the book details…';
+  if(barEl) barEl.style.width = '40%';
+  try{
+    const content = scanPhotos.slice(0,4).map(p=>{
+      const m = /^data:(image\/[a-z+]+);base64,(.+)$/.exec(p.ocrUrl || p.dataUrl || '');
+      return m ? { type:'image', source:{ type:'base64', media_type:m[1], data:m[2] } } : null;
+    }).filter(Boolean);
+    if(!content.length) throw new Error('Could not prepare the photographs.');
+    content.push({ type:'text', text: AI_PROMPT });
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method:'POST',
+      headers:{ 'content-type':'application/json', 'x-api-key':key, 'anthropic-version':'2023-06-01', 'anthropic-dangerous-direct-browser-access':'true' },
+      body: JSON.stringify({ model: AI_MODEL, max_tokens: 800, messages:[{ role:'user', content }] })
+    });
+    const data = await res.json().catch(()=>({}));
+    if(!res.ok){
+      const why = (data && data.error && data.error.message) || res.statusText || 'Unknown error';
+      throw new Error(res.status === 401 ? 'Your API key was not accepted (401). Check it and try again.' : `AI request failed (${res.status}): ${why}`);
+    }
+    const txt = (data.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('');
+    const mm = txt.match(/\{[\s\S]*\}/);
+    if(!mm) throw new Error('The AI reply could not be understood. Please try again.');
+    const j = JSON.parse(mm[0]);
+    const clean = v => (typeof v === 'string') ? v.trim().slice(0,200) : '';
+    const parsed = {
+      titleEn: clean(j.titleEn), titleSi: clean(j.titleSi), authorEn: clean(j.authorEn), authorSi: clean(j.authorSi),
+      translatorEn: clean(j.translatorEn), translatorSi: clean(j.translatorSi),
+      language: ['Sinhala','English','Other'].includes(j.language) ? j.language : '',
+      bookType: (j.bookType === 'Translation' || j.translatorEn || j.translatorSi) ? 'Translation' : ''
+    };
+    const detected = new Set(); Object.entries(parsed).forEach(([k,v])=>{ if(v) detected.add(k); });
+    if(!detected.size){ showErr('<strong>Nothing readable found.</strong> Try a clearer, flatter photo of the cover or title page—or add the book manually.'); return; }
+    const coverPhoto = scanPhotos[0]?.dataUrl || null;
+    ocrBusy = false;
+    closeScanModal();
+    openForm(null, { photo: coverPhoto, ocrPrefill: parsed, ocrDetected: detected, ocrRaw: txt });
+    toast('AI reading complete. Please check every field before pressing Save.');
+  }catch(err){
+    console.error(err);
+    showErr(`<strong>AI reading failed:</strong> ${esc((err && err.message) || String(err))}${/Failed to fetch|NetworkError/i.test(String(err&&err.message))?' (network or browser blocked the request)':''}`);
+  }finally{
+    ocrBusy = false;
+    if($('scanQueue')) renderScanQueue();
+    if(progBox) progBox.classList.add('hidden');
+  }
+}
+
 function hasOcrConsent(){
   try{ return localStorage.getItem('myLibraryOcrConsent') === '1'; }catch{ return false; }
 }
@@ -491,6 +557,11 @@ function openScanModal(initialPhotos=[]){
           <div id="scanStatusText" style="font-size:13px;font-weight:600">Preparing OCR…</div>
           <div class="scan-bar"><span id="scanBarFill"></span></div>
         </div>
+        <details id="aiBox" style="margin:10px 0;padding:10px 12px;border:1px solid var(--line,#ddd);border-radius:10px">
+          <summary style="cursor:pointer;font-weight:600">Better accuracy: read with Claude AI (optional)</summary>
+          <div class="hint" style="margin:8px 0">Much better than offline OCR, especially for Sinhala covers. Your photos are sent to Anthropic's API using <strong>your own API key</strong> (create one at console.anthropic.com). The key is saved only on this device. Needs internet; each scan costs a small amount.</div>
+          <input type="password" id="aiKeyInput" placeholder="Anthropic API key (sk-ant-…)" autocomplete="off" autocapitalize="off" spellcheck="false" style="width:100%" value="${esc(getAiKey())}">
+        </details>
         <div id="scanErrorBox" class="settings-warning hidden"></div>
         <details id="scanRawDetails" class="scan-raw hidden">
           <summary>Recognised raw text (for verification)</summary>
@@ -499,6 +570,7 @@ function openScanModal(initialPhotos=[]){
         <div class="form-actions">
           <button type="button" class="btn" id="scanManualBtn">Add manually instead</button>
           <button type="button" class="btn" id="scanUseCoverOnlyBtn" disabled>Use photo as cover only</button>
+          <button type="button" class="btn" id="scanAiBtn" disabled>Read with AI</button>
           <button type="button" class="btn primary" id="scanRunBtn" disabled>Run OCR &amp; review</button>
         </div>
       </div>
@@ -511,6 +583,7 @@ function openScanModal(initialPhotos=[]){
   $('scanManualBtn').onclick = ()=>{ const first = scanPhotos[0]?.dataUrl || null; closeScanModal(); openForm(null, { photo: first }); };
   $('scanUseCoverOnlyBtn').onclick = ()=>{ const first = scanPhotos[0]?.dataUrl || null; closeScanModal(); openForm(null, { photo: first }); toast('Photo attached as cover. Complete details and press Save.'); };
   $('scanRunBtn').onclick = runScanOcr;
+  $('scanAiBtn').onclick = runAiScan;
 }
 
 function closeScanModal(){
@@ -541,6 +614,7 @@ function renderScanQueue(){
   }
   const hasPhotos = scanPhotos.length > 0;
   if($('scanRunBtn')) $('scanRunBtn').disabled = !hasPhotos || ocrBusy;
+  if($('scanAiBtn')) $('scanAiBtn').disabled = !hasPhotos || ocrBusy;
   if($('scanUseCoverOnlyBtn')) $('scanUseCoverOnlyBtn').disabled = !hasPhotos || ocrBusy;
 }
 
